@@ -7,7 +7,30 @@
   next to Unrated. Choosing ★★★ only selects the photos in view rated exactly three stars, where before the menu
   could only select three stars and up (#3311).
 
-## Unreleased
+## 0.22.0 (2026-11-28)
+
+### Scripted imports say what they skipped
+- `library.import` now reports what its folder walk left out, `skipped: {unreadable, unsupported}`, as
+  `library.importPreview` already did, so a script or MCP client can tell a skipped file from a missing one (#4319).
+
+### The crop shows its size in pixels
+- The Crop panel shows the size the crop leaves, in pixels (as a full-size export makes it, such as 2160 × 2700 px),
+  and dragging a crop handle shows it beside the pointer as it changes, so you can keep a minimum resolution while
+  you crop (issue #4106).
+
+### Shift+Tab hides all the panels
+- Window ▸ Hide All Panels (Shift+Tab, Lightroom Classic's Toggle All Panels) hides the left sidebar, the right panel,
+  the Presets column and the filmstrip; the next press brings back exactly what was shown, so a panel that was already
+  hidden stays hidden. Showing a panel by hand in between starts over, and with no panel shown and nothing to bring
+  back it shows the usual panels. A keymap that gives Shift+Tab to another command
+  keeps it, and in a text field Shift+Tab still moves the keyboard focus (carries #1195).
+
+### AI Defringe
+- Optics ▸ Defringe has an AI Defringe switch with an Amount. It removes colour fringes of every hue (purple,
+  blue-violet and green edges from the lens) with a trained model and leaves real colours alone. Install a model of your
+  own in Settings ▸ AI Defringe: LightCraft comes with none. Each photo's correction is made once in the background and
+  kept, so switching it off and on or moving Amount is instant, and an export makes it if it is missing. See
+  [AI Defringe](ai-defringe.md).
 
 ### Space opens a photo from the grid
 - In the Grid and the Square Grid, Space opens the active photo in Detail, fitted to the window, as in Lightroom
