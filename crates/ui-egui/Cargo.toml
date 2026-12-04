@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 # The synced cloud folder every Craft app shares (crates/craft-sync): iCloud Drive and the others.
 craft-sync = { path = "../craft-sync" }
-craft-ui = { workspace = true }
+craft = { workspace = true }
 craft-window = { workspace = true }
 lightcraft-geom = { workspace = true }
 lightcraft-meta = { workspace = true }
@@ -32,6 +32,8 @@ serde_json = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+# `ScreenshotSlot::detached` stands in for the renderer in the screenshot lifecycle tests
+craft = { workspace = true, features = ["screen-testing"] }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
 # The model-setup tests install and resume a real denoise model. Without this the engine's
