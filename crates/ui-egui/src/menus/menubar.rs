@@ -303,6 +303,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "panel.info",
             "panel.keywords",
             "panel.bursts",
+            "panel.assistant",
             "---",
             "@Edit Sections",
             "@Tools",
