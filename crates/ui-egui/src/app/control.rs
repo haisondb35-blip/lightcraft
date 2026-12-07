@@ -9,20 +9,22 @@ impl LightcraftApp {
     pub(super) fn drain_control(&mut self, ctx: &egui::Context) {
         // Open from the start and listed for the other Craft apps (once).
         self.assistant.share(ctx);
-        if let Some(rx) = self.control_rx.take() {
-            self.drain_from(ctx, &rx);
-            self.control_rx = Some(rx);
-        }
+        // the agent link's requests (Settings › AI Agents) run through the same methods as `--control`'s
+        #[cfg(not(target_arch = "wasm32"))]
+        let from_agents = self.agents.sync(ctx);
+        #[cfg(target_arch = "wasm32")]
+        let from_agents: Vec<control::ControlRequest> = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.end_agents_page_refusal();
+        let rx = self.control_rx.take();
+        let mut queued = rx.iter().flat_map(|rx| rx.try_iter()).collect::<Vec<_>>();
+        self.control_rx = rx;
         // The AI Assistant pane's own channel, driven by the Claude (or Codex) it started.
         if let Some(rx) = self.assistant.control_rx.take() {
-            self.drain_from(ctx, &rx);
+            queued.extend(rx.try_iter());
             self.assistant.control_rx = Some(rx);
         }
-    }
-
-    /// Handle every request waiting on `rx` (see [`Self::drain_control`]).
-    fn drain_from(&mut self, ctx: &egui::Context, rx: &std::sync::mpsc::Receiver<crate::ControlRequest>) {
-        while let Ok(req) = rx.try_recv() {
+        for req in from_agents.into_iter().chain(queued) {
             // a request its sender gave up on (the window drew nothing for a while) is not run
             // late: it would happen twice once the sender retries (issue #718)
             if !req.take() {
@@ -45,6 +47,15 @@ impl LightcraftApp {
                     }
                 }
             }
+        }
+    }
+
+    /// Settings is closed: control input that reached Settings › AI Agents while it was open no
+    /// longer keeps the person's own changes there from being saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn end_agents_page_refusal(&mut self) {
+        if !matches!(self.ui.dialog, Some(crate::state::Dialog::Settings { .. })) {
+            self.agents.page_by_control = false;
         }
     }
 

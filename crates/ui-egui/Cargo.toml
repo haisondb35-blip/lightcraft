@@ -59,3 +59,5 @@ toml = "1"
 # TLS as craft-update, so nothing new is built.
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "_ring", "gzip", "platform-verifier"] }
 craft-update = { workspace = true }
+# Agents in the open window: the agent link host and the Settings › AI Agents page.
+craft = { workspace = true, features = ["automation-agents"] }

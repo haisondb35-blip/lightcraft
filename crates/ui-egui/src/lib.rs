@@ -16,6 +16,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
 };
 
 pub mod assistant;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod brush_live;
 pub mod canvas_keys;
 pub mod channel;
@@ -190,6 +192,9 @@ pub struct LightcraftApp {
     /// The AI Assistant pane (Window > AI Assistant) and whether it is shown.
     pub assistant: assistant::Assistant,
     pub assistant_open: bool,
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub agents: agents::Agents,
     pending_screenshots: Vec<PendingShot>,
     /// Synthetic-input control requests waiting for a fresh layout and delivery (plan §4.5).
     pending_gestures: Vec<PendingGesture>,

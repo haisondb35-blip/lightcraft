@@ -85,6 +85,8 @@ impl LightcraftApp {
             control_rx: None,
             assistant: crate::assistant::Assistant::default(),
             assistant_open: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: Default::default(),
             pending_screenshots: vec![],
             pending_gestures: vec![],
             layout_epoch: 0,
@@ -211,6 +213,19 @@ impl LightcraftApp {
         self.control_rx = Some(rx);
         // keep CPU copies of photo textures so `ui.screenshot {"headless": true}` can draw them
         self.renderer.keep_pixels = true;
+        self
+    }
+
+    /// Attach the agent link ([`crate::agents`]). With the suite's `AI-MCP` flag, keep CPU copies of
+    /// photo textures from the first render on, as `--control` does: an agent's
+    /// `ui.screenshot {"headless": true}` draws them, and a texture made without one isn't remade
+    /// when the launcher's switch turns on later.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        if agents.mcp_flag() {
+            self.renderer.keep_pixels = true;
+        }
+        self.agents = agents;
         self
     }
 
