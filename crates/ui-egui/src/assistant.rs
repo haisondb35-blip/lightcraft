@@ -16,9 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
 use craft::ui::contract::{Bind, Entry, Show as _};
 use craft::ui::pickers::ComboBox;
+use serde_json::{Value, json};
 
 pub mod api;
 pub mod embed;
