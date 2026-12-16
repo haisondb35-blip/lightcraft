@@ -17,6 +17,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use craft::ui::contract::{Bind, Entry, Show as _};
+use craft::ui::pickers::ComboBox;
 
 pub mod api;
 pub mod embed;
@@ -1532,11 +1534,12 @@ pub fn pane(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     }
     ui.horizontal(|ui| {
         let mut chosen = a.provider;
-        egui::ComboBox::from_id_salt("assistant_provider").selected_text(chosen.label()).show_ui(ui, |ui| {
-            for p in Provider::ALL {
-                ui.selectable_value(&mut chosen, p, p.label());
-            }
-        });
+        let options: Vec<Entry<String>> = Provider::ALL.iter().map(|p| Entry::new(p.label().to_owned(), p.label().to_owned())).collect();
+        let mut text = chosen.label().to_owned();
+        ComboBox::new("Provider".to_owned(), Bind::bound(&mut text), &options).show(ui);
+        if let Some(p) = Provider::ALL.into_iter().find(|p| p.label() == text) {
+            chosen = p;
+        }
         if chosen != a.provider {
             a.set_provider(chosen);
             if let Some(store) = &a.memory {
@@ -1545,11 +1548,12 @@ pub fn pane(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
         }
         if a.provider == Provider::Claude {
             let mut model = a.model;
-            egui::ComboBox::from_id_salt("assistant_model").selected_text(model.label()).show_ui(ui, |ui| {
-                for m in ClaudeModel::ALL {
-                    ui.selectable_value(&mut model, m, m.label());
-                }
-            });
+            let options: Vec<Entry<String>> = ClaudeModel::ALL.iter().map(|m| Entry::new(m.label().to_owned(), m.label().to_owned())).collect();
+            let mut text = model.label().to_owned();
+            ComboBox::new("Model".to_owned(), Bind::bound(&mut text), &options).show(ui);
+            if let Some(m) = ClaudeModel::ALL.into_iter().find(|m| m.label() == text) {
+                model = m;
+            }
             if model != a.model {
                 a.model = model;
                 if let Some(store) = &a.memory {
