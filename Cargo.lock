@@ -5984,6 +5984,7 @@ version = "0.23.6"
 dependencies = [
  "craft-http-url",
  "log",
+ "rustix 1.1.6",
  "rustls",
  "rustls-rustcrypto",
  "sha2 0.11.3",
