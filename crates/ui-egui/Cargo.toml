@@ -13,7 +13,6 @@ workspace = true
 # The synced cloud folder every Craft app shares (crates/craft-sync): iCloud Drive and the others.
 craft-sync = { path = "../craft-sync" }
 craft = { workspace = true }
-craft-window = { workspace = true }
 lightcraft-geom = { workspace = true }
 lightcraft-meta = { workspace = true }
 lightcraft-color = { workspace = true }
@@ -63,3 +62,7 @@ ureq = { version = "3.4", default-features = false, features = ["rustls-no-provi
 craft-update = { workspace = true }
 # Agents in the open window: the agent link host and the Settings › AI Agents page.
 craft = { workspace = true, features = ["automation-agents"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true, features = ["NSButton", "NSControl", "NSView"] }

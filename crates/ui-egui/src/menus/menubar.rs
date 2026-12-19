@@ -333,6 +333,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
         &[
             "app.discord",
             "app.feedback",
+            "app.reportBug",
             "---",
             "app.website",
             "app.github",
@@ -392,6 +393,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "map.copyCoordinates",
             "map.pasteCoordinates",
             "metadata.reverseGeocode",
+            "metadata.fillLocations",
             "metadata.downloadPlaceNames",
             "---",
             "faces.detect",
@@ -571,6 +573,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.beforeAfterSplit" => Some(u.before_after == crate::state::BeforeAfter::Split),
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar),
+        "view.timeline" => Some(u.filter_bar && u.timeline.is_some()),
         "library.toggleFilters" => Some(!app.session.filters_off()),
         "view.soloSections" => Some(u.single_panel),
         "view.navigator" => Some(u.navigator),
@@ -1192,6 +1195,10 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
     }
+    // Open Recent Library: the window says which library is opening before it does (#2718)
+    if let Some(r) = crate::library_open::later(app, id, &params) {
+        return r;
+    }
     // Empty Recently Deleted always asks: the photos leave the library and their files stay on disk
     if id == "library.emptyRecentlyDeleted" {
         let (ids, paths) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
@@ -1228,7 +1235,8 @@ pub enum NativeCommand {
     Run,
     /// Quit stays available: the host still runs the existing tasks/unsaved-changes confirmation.
     Quit,
-    /// A quit/settings notice or the blocking library window owns input: drop the command.
+    /// A quit/settings notice, the blocking library window or a library waiting to open owns
+    /// input: drop the command.
     Blocked,
 }
 
@@ -1243,7 +1251,8 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     if id == "app.quit" {
         return NativeCommand::Quit;
     }
-    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) || crate::library_open::blocks_input(app)
+    {
         return NativeCommand::Blocked;
     }
     NativeCommand::Run
