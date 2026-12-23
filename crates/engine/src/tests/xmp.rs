@@ -2663,6 +2663,7 @@ fn external_edit_copy_is_stacked() {
     assert_eq!(d.bit_depth, 16);
     let new = lightcraft_catalog::PhotoId(r["id"].as_u64().unwrap());
     assert_eq!(s.active(), Some(new));
+    assert_eq!(r["stacked"], true, "the result says the copy is stacked: {r}");
     let st = s.catalog.stack_of(new).expect("stacked");
     assert_eq!((st.top(), st.photos.contains(&orig)), (new, true));
     let r2 = s.execute("photo.editExternal", &json!({"colorSpace": "proPhoto"})).unwrap();
@@ -2722,6 +2723,39 @@ fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_co
     let st = s.catalog.stack_of(id).expect("restacked");
     assert_eq!((st.top(), st.photos.contains(&orig)), (id, true));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #6158: the trashed copy's record names its file by another spelling of the path. The render lands on that file,
+/// import restores the copy without relinking it, and the render must not be removed as an orphan.
+#[test]
+fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spelling() {
+    for (name, detour) in [("dot", "."), ("dotdot", "sub/..")] {
+        let dir = temp_dir(&format!("extedit-spelling-{name}"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({})).unwrap();
+        let first_path = first["path"].as_str().unwrap().to_string();
+        // the copy's record is dropped (its file stays) and the file is imported again under another spelling
+        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+        let respelled = dir.join(detour).join(Path::new(&first_path).file_name().unwrap()).to_string_lossy().to_string();
+        let imported = s.execute("library.import", &json!({"paths": [respelled]})).unwrap();
+        let copy = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().expect("the copy is imported again"));
+        let source = lightcraft_catalog::Source::File { path: respelled };
+        assert_eq!(s.catalog.photo(copy).unwrap().source, source, "import keeps the spelling it was given");
+        s.execute("photo.delete", &json!({"ids": [copy.0]})).unwrap();
+        std::fs::remove_file(&first_path).unwrap();
+        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+        let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
+        assert_eq!(again["id"].as_u64(), Some(copy.0), "{name}: the trashed copy is restored: {again}");
+        let photo = s.catalog.photo(copy).unwrap();
+        assert!(!photo.deleted && photo.source == source, "{name}: restored under the path it had: {again}");
+        assert!(Path::new(again["path"].as_str().unwrap()).is_file(), "{name}: the copy handed to the editor has its file: {again}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Review of #3628: the unchanged copy is still in the original's stack, but under it and collapsed. As for a new copy,

@@ -536,6 +536,42 @@ fn a_missing_file_found_back_is_asked_again_at_another_size() {
     assert!(app.renderer.is_pending(Slot::Thumb(id)), "found back: asked again");
 }
 
+/// An unedited raw whose file is missing is edited, so the render's failure replaces its camera preview's, and the edit
+/// is undone: when the drive comes back, the preview is asked for again, not held back by the note of its first try
+/// with no failure left to show.
+#[test]
+fn a_missing_raw_edited_and_undone_asks_for_its_preview_again_when_found_back() {
+    let (mut app, work, ctx) = raw_quick_fixture();
+    app.renderer.pool = JobPool::new(0);
+    app.session.media.preview_loader = Some(Arc::new(|_, _| None));
+    app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("No such file or directory (os error 2)".into())));
+    app.session.media.availability.set_probe(Arc::new(|_| false));
+    let id = PhotoId(1);
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(1), 1);
+    app.renderer.poll(&ctx, &mut app.session);
+    assert!(app.renderer.failure(Slot::ThumbQuick(id)).is_some(), "the camera preview failed");
+
+    let mut edit = (*app.session.catalog.photo(id).unwrap().develop).clone();
+    edit.light.exposure += 0.5;
+    app.session.commit("Exposure", Op::SetDevelop { id, settings: Arc::new(edit), label: "Exposure".into(), edited: None }).unwrap();
+    app.renderer.poll(&ctx, &mut app.session);
+    // (an edited raw has no embedded preview: only its render is asked for)
+    request(&mut app);
+    let (slot, job) = take_job(&work);
+    assert_eq!(slot, Slot::Thumb(id));
+    finish(&mut app, &work, &ctx, slot, job.run());
+    assert!(app.renderer.failure(Slot::Thumb(id)).is_some(), "the render failed too");
+    assert!(app.renderer.failure(Slot::ThumbQuick(id)).is_none(), "and replaced the preview's failure");
+
+    app.run("edit.undo", serde_json::json!({})).unwrap();
+    app.renderer.poll(&ctx, &mut app.session);
+    app.session.media.availability.set_probe(Arc::new(|_| true));
+    app.renderer.poll(&ctx, &mut app.session);
+    request(&mut app);
+    assert!(app.renderer.is_pending(Slot::ThumbQuick(id)), "found back: the preview is asked for again");
+}
+
 /// Compare asks for its tiles' thumbnails at 256 px, outside `grid::request_thumb`, while the
 /// filmstrip under it asks at 512 px on a 2x display, first in the frame. Compare's request
 /// replaces the filmstrip's, so the failure that comes back is Compare's: each size is asked once,
@@ -767,6 +803,50 @@ fn request(app: &mut crate::LightcraftApp) {
     crate::panels::grid::request_thumb(app, PhotoId(1), 256, 10);
 }
 
+#[test]
+fn thumbnail_cpu_copies_preserve_colors_and_follow_texture_lifetime() {
+    let photo = PhotoId(1);
+    let opaque = [[255, 80, 0, 255], [19, 37, 249, 255]];
+    let translucent = [[255, 80, 0, 255], [230, 180, 20, 96]];
+    for slot in [Slot::Thumb(photo), Slot::ThumbQuick(photo)] {
+        let (mut app, work, ctx) = fixture();
+        let upload = |app: &mut crate::LightcraftApp, keep, data: [[u8; 4]; 2]| {
+            app.renderer.keep_pixels = keep;
+            let mut job = app.session.render_job(photo, 64, 64, false, true).unwrap();
+            job.key = lightcraft_preview::next_tick();
+            app.renderer.request(slot, job, 100);
+            let (_, job) = take_job(&work);
+            let mut result = job.run();
+            result.rendered.as_mut().unwrap().image = lightcraft_raster::Rgba8 { width: 2, height: 1, data: data.to_vec() };
+            finish(app, &work, &ctx, slot, result);
+            app.renderer.textures[&slot].id()
+        };
+        let copy_bytes = |r: &Renderer| r.memory()["textures"]["cpuCopyBytes"].as_u64().unwrap();
+
+        let id = upload(&mut app, false, opaque);
+        assert!(app.renderer.cpu_textures().is_empty());
+        assert_eq!(copy_bytes(&app.renderer), 0);
+
+        assert_eq!(upload(&mut app, true, opaque), id);
+        let cpu = app.renderer.cpu_textures_for(&HashSet::from([id]));
+        assert_eq!(cpu[&id].image.size, [2, 1]);
+        assert_eq!(cpu[&id].image.pixels, [egui::Color32::from_rgb(255, 80, 0), egui::Color32::from_rgb(19, 37, 249)]);
+        assert_eq!(copy_bytes(&app.renderer), 6);
+        assert!(app.renderer.cpu_textures_for(&HashSet::from([egui::TextureId::User(1)])).is_empty());
+
+        assert_eq!(upload(&mut app, true, translucent), id);
+        let cpu = app.renderer.cpu_textures_for(&HashSet::from([id]));
+        assert_eq!(cpu[&id].image.pixels, [egui::Color32::from_rgb(255, 80, 0), egui::Color32::from_rgba_unmultiplied(230, 180, 20, 96)]);
+        assert_eq!(copy_bytes(&app.renderer), 8);
+
+        assert_eq!(upload(&mut app, true, opaque), id);
+        assert_eq!(copy_bytes(&app.renderer), 6);
+        app.renderer.release(slot);
+        assert_eq!(copy_bytes(&app.renderer), 0);
+        assert!(app.renderer.cpu_textures_for(&HashSet::from([id])).is_empty());
+    }
+}
+
 /// What a [`TestScreen`] was asked to show: (the id to update, the sampling).
 #[cfg(not(target_arch = "wasm32"))]
 type Shown = std::sync::Arc<std::sync::Mutex<Vec<(Option<egui::TextureId>, egui::TextureOptions)>>>;
@@ -779,6 +859,7 @@ struct TestScreen(
     lightcraft_engine::gpu::wgpu::Queue,
     std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
     Shown,
+    std::rc::Rc<std::cell::Cell<usize>>,
 );
 #[cfg(not(target_arch = "wasm32"))]
 impl ScreenTextures for TestScreen {
@@ -795,6 +876,7 @@ impl ScreenTextures for TestScreen {
         self.2.lock().unwrap().push(id);
     }
     fn read(&self, frame: &lightcraft_engine::media::ScreenFrame) -> Option<egui::ColorImage> {
+        self.4.set(self.4.get() + 1);
         let img = lightcraft_engine::gpu::read_texture(&self.0, &self.1, &frame.texture, frame.width, frame.height).ok()?;
         Some(color_image(&img))
     }
@@ -811,6 +893,7 @@ impl ScreenTextures for TestScreen {
 fn gpu_drawn_fixture(
     freed: std::sync::Arc<std::sync::Mutex<Vec<egui::TextureId>>>,
     shown: Shown,
+    reads: std::rc::Rc<std::cell::Cell<usize>>,
 ) -> Result<(crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context, lightcraft_engine::media::ScreenFrame), &'static str> {
     use lightcraft_engine::gpu::wgpu;
     // The render device (created if need be, also while another test has turned GPU rendering
@@ -867,7 +950,7 @@ fn gpu_drawn_fixture(
         }
     }
     let (mut app, work, ctx) = fixture();
-    app.renderer.set_screen_textures(Box::new(TestScreen(device, queue, freed, shown)));
+    app.renderer.set_screen_textures(Box::new(TestScreen(device, queue, freed, shown, reads)));
     Ok((app, work, ctx, lightcraft_engine::media::ScreenFrame { texture, width: w, height: h }))
 }
 
@@ -877,7 +960,8 @@ fn gpu_drawn_fixture(
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
-    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), Default::default()) {
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), Default::default(), reads.clone()) {
         Ok(fixture) => fixture,
         Err(why) => {
             lightcraft_testkit::skip!(Gpu, "{why}");
@@ -893,10 +977,14 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
     result.frame = Some(frame);
     finish(&mut app, &work, &ctx, slot, result);
     let t = app.renderer.textures.get(&Slot::Main).unwrap();
-    assert_eq!(t.id(), egui::TextureId::User(7), "the draft is drawn from the GPU");
+    let id = t.id();
+    assert_eq!(id, egui::TextureId::User(7), "the draft is drawn from the GPU");
     assert!(t.pixels.is_none());
-    let cpu = app.renderer.cpu_textures();
-    let shot = cpu.get(&egui::TextureId::User(7)).expect("the headless screenshot has the view's pixels");
+    assert!(app.renderer.cpu_textures_for(&HashSet::from([egui::TextureId::Managed(0)])).is_empty());
+    assert_eq!(reads.get(), 0, "no mesh uses the GPU texture");
+    let cpu = app.renderer.cpu_textures_for(&HashSet::from([id]));
+    assert_eq!(reads.get(), 1, "the visible texture is read once");
+    let shot = cpu.get(&id).expect("the headless screenshot has the view's pixels");
     assert_eq!(shot.image.size, [w, h]);
     assert_eq!(shot.image.pixels[4], egui::Color32::from_rgb(40, 100, 200));
 }
@@ -908,7 +996,7 @@ fn a_headless_screenshot_reads_back_a_view_drawn_from_the_gpu() {
 #[test]
 fn releasing_a_slot_frees_its_gpu_texture() {
     let freed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(freed.clone(), Default::default()) {
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(freed.clone(), Default::default(), Default::default()) {
         Ok(fixture) => fixture,
         Err(why) => {
             lightcraft_testkit::skip!(Gpu, "{why}");
@@ -936,7 +1024,7 @@ fn releasing_a_slot_frees_its_gpu_texture() {
 #[test]
 fn a_gpu_drawn_native_render_reaches_the_host_with_nearest_magnification() {
     let shown: Shown = Default::default();
-    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), shown.clone()) {
+    let (mut app, work, ctx, frame) = match gpu_drawn_fixture(Default::default(), shown.clone(), Default::default()) {
         Ok(fixture) => fixture,
         Err(why) => {
             lightcraft_testkit::skip!(Gpu, "{why}");
@@ -1443,10 +1531,7 @@ fn library_reset_rejects_old_job_even_when_photo_id_and_key_are_reused() {
     let expected = new.clone().run().rendered.unwrap().image.as_bytes();
     finish(&mut app, &work, &ctx, slot, new.run());
     finish(&mut app, &work, &ctx, slot, old_result);
-    assert_eq!(
-        app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
-        expected
-    );
+    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(), expected);
 }
 
 #[test]
@@ -1476,7 +1561,7 @@ fn late_results_and_errors_cannot_replace_newest_pixels_or_sources() {
             finish(&mut app, &work, &ctx, slot, new.run());
         }
         assert_eq!(
-            app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
+            app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
             expected
         );
         assert!(app.renderer.failure(slot).is_none());
@@ -1490,7 +1575,7 @@ fn undo_to_existing_texture_supersedes_pending_edit() {
     let (slot, first) = take_job(&work);
     let key = first.key;
     finish(&mut app, &work, &ctx, slot, first.run());
-    let original = app.renderer.thumb(PhotoId(1)).unwrap().pixels.clone().unwrap();
+    let original = app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap();
     let mut edit = lightcraft_develop::DevelopSettings::default();
     edit.light.exposure = 1.0;
     let undo = app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "edit".into(), edited: None }).unwrap();
@@ -1502,7 +1587,7 @@ fn undo_to_existing_texture_supersedes_pending_edit() {
     assert_eq!(restored.key, key);
     finish(&mut app, &work, &ctx, slot, restored.run());
     finish(&mut app, &work, &ctx, slot, edited.run());
-    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels, original.pixels);
+    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels, original.pixels);
 }
 
 /// First request: other buckets must not replace the pending job. Returns the pending key.
@@ -1844,7 +1929,7 @@ fn explicit_clear_repairs_same_key_bad_pixels_and_rejects_old_same_key_job() {
     request(&mut app);
     let (slot, corrupt) = take_job(&work);
     finish(&mut app, &work, &ctx, slot, corrupt.run());
-    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels[0].to_array(), [255, 0, 255, 255]);
+    assert_eq!(app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels[0].to_array(), [255, 0, 255, 255]);
     // An old job can have the SAME render key and stale decoded pixels.
     let mut old = job.clone();
     old.source = lightcraft_engine::media::SourceRef::Loaded(Box::new(lightcraft_engine::media::DecodedSource::new(
@@ -1864,7 +1949,7 @@ fn explicit_clear_repairs_same_key_bad_pixels_and_rejects_old_same_key_job() {
     finish(&mut app, &work, &ctx, slot, old.run());
     assert_eq!(cache.get(key).unwrap().as_bytes(), expected.as_bytes());
     assert_eq!(
-        app.renderer.thumb(PhotoId(1)).unwrap().pixels.as_ref().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
+        app.renderer.thumb(PhotoId(1)).unwrap().cpu_image().unwrap().pixels.iter().flat_map(|c| c.to_array()).collect::<Vec<_>>(),
         expected.as_bytes()
     );
 }
@@ -1889,7 +1974,7 @@ fn undo_to_embedded_thumb_rejects_late_full_render() {
     let (key_a, pixels_a) = {
         let shown = app.renderer.thumb(id).unwrap();
         assert_eq!(shown.quick, Some(QuickSource::Embedded));
-        (shown.key, shown.pixels.as_ref().unwrap().pixels.clone())
+        (shown.key, shown.cpu_image().unwrap().pixels.clone())
     };
     assert!(app.renderer.textures.contains_key(&quick_slot));
     assert!(!app.renderer.textures.contains_key(&full_slot));
@@ -1914,7 +1999,7 @@ fn undo_to_embedded_thumb_rejects_late_full_render() {
     {
         let restored = app.renderer.thumb(id).unwrap();
         assert_eq!(restored.key, key_a);
-        assert_eq!(restored.pixels.as_ref().unwrap().pixels, pixels_a);
+        assert_eq!(restored.cpu_image().unwrap().pixels, pixels_a);
         assert_eq!(restored.quick, Some(QuickSource::Embedded));
     }
     assert!(work.borrow().jobs.is_empty(), "restoring embedded-final A needs no full render");
@@ -1928,12 +2013,12 @@ fn undo_to_embedded_thumb_rejects_late_full_render() {
 
     let shown = app.renderer.thumb(id).unwrap();
     assert_eq!(shown.key, key_a, "late edited Thumb(B) must not replace restored embedded ThumbQuick(A)");
-    assert_eq!(shown.pixels.as_ref().unwrap().pixels, pixels_a);
+    assert_eq!(shown.cpu_image().unwrap().pixels, pixels_a);
     assert_eq!(shown.quick, Some(QuickSource::Embedded));
     let quick = app.renderer.textures.get(&quick_slot).expect("the correct embedded thumbnail must remain installed");
     assert_eq!(quick.key, key_a);
     assert_eq!(quick.quick, Some(QuickSource::Embedded));
-    assert_eq!(quick.pixels.as_ref().unwrap().pixels, pixels_a);
+    assert_eq!(quick.cpu_image().unwrap().pixels, pixels_a);
     assert!(!app.renderer.is_pending(full_slot));
 }
 
@@ -2571,6 +2656,63 @@ fn stepping_fast_drops_the_queued_before_render() {
 }
 
 #[test]
+fn thumb_failure_reports_only_a_thumbnail_that_will_not_arrive() {
+    let id = PhotoId(5);
+    let mut r = Renderer::default();
+    assert_eq!(r.thumb_failure(id), None, "nothing failed");
+    // An unedited raw asks only for the embedded preview: its failure is final.
+    r.failed.insert(Slot::ThumbQuick(id), (1, "no embedded preview".into(), 0, id));
+    assert_eq!(r.thumb_failure(id), Some("no embedded preview"));
+    // While the full render is still on its way, the cell is loading, not unreadable.
+    r.pending.insert(Slot::Thumb(id), (2, 10));
+    assert_eq!(r.thumb_failure(id), None, "a pending thumbnail may still arrive");
+    r.failed.insert(Slot::Thumb(id), (2, "decode failed".into(), 0, id));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_quick_request_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(6);
+    let mut r = Renderer::default();
+    r.failed.insert(Slot::ThumbQuick(id), (1, "no embedded preview".into(), 0, id));
+    // the size changed: a new embedded-preview request (another key) is on its way, so the cell is loading
+    r.pending.insert(Slot::ThumbQuick(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a replacement of the failed quick render is pending");
+    // the very request that failed is asked for again (after an eviction): until it answers the failure stands
+    r.pending.insert(Slot::ThumbQuick(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("no embedded preview"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_full_request_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(7);
+    let mut r = Renderer::default();
+    r.failed.insert(Slot::Thumb(id), (1, "decode failed".into(), 0, id));
+    // the size changed or the file was relinked: a replacement with another key is on its way, so the cell is loading
+    r.pending.insert(Slot::Thumb(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a replacement of the failed full render is pending");
+    // the very request that failed is asked for again: until it answers the failure stands
+    r.pending.insert(Slot::Thumb(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+}
+
+#[test]
+fn thumb_failure_waits_for_a_new_quick_request_after_a_full_failure_but_not_for_a_retry_of_the_failed_one() {
+    let id = PhotoId(8);
+    let mut r = Renderer::default();
+    // an edited raw's full render failed; its edit was undone, so only the embedded preview is asked for
+    r.failed.insert(Slot::Thumb(id), (1, "decode failed".into(), 0, id));
+    r.pending.insert(Slot::ThumbQuick(id), (3, 10));
+    assert_eq!(r.thumb_failure(id), None, "a quick request with another key is on its way: the cell is loading");
+    // the very request that failed is asked for again: until it answers the failure stands
+    r.pending.insert(Slot::ThumbQuick(id), (1, 10));
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+    // nothing is on its way
+    r.pending.clear();
+    assert_eq!(r.thumb_failure(id), Some("decode failed"));
+}
+
+#[test]
 fn fractional_native_crops_use_nearest_only_at_the_native_render_size() {
     let (mut app, _, _) = fixture();
     for (w, h, native) in [(125, 100, (101, 81)), (100, 125, (81, 101))] {
@@ -2754,7 +2896,7 @@ fn native_small_main_stays_linear_in_fit() {
     assert_eq!(options, egui::TextureOptions::LINEAR, "native small Main in Fit");
     let id = t.tex.id();
     let key = t.key;
-    let pixels = t.pixels.clone().unwrap();
+    let pixels = t.cpu_image().unwrap();
     assert_eq!(app.renderer.cpu_textures()[&id].magnification, egui::TextureFilter::Linear);
     // No render finishes during these switches: exercise the retained SizeHold texture.
     for (zoom, filter, changed) in [
@@ -2771,7 +2913,7 @@ fn native_small_main_stays_linear_in_fit() {
         assert_eq!(t.tex.id(), id);
         assert_eq!(t.tex.size(), [512, 512]);
         assert_eq!(t.key, key);
-        assert!(Arc::ptr_eq(t.pixels.as_ref().unwrap(), &pixels));
+        assert!(Arc::ptr_eq(&t.cpu_image().unwrap(), &pixels));
         let mut delta = ctx.tex_manager().write().take_delta();
         if changed {
             let updates = &delta.set[&id];
@@ -2949,7 +3091,7 @@ fn the_online_only_answer_wins_over_an_older_thumbnail_error() {
 }
 
 /// An unedited raw is asked only for its quick thumbnail, so that is where "online only" is remembered: the cell still
-/// shows its cloud, while a quick thumbnail's other failure leaves the cell as it was.
+/// shows its cloud, and a quick thumbnail's other failure, with nothing else on its way, is the cell's failure.
 #[test]
 fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
     let mut r = Renderer::default();
@@ -2957,7 +3099,7 @@ fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
     r.failed.insert(Slot::ThumbQuick(cloud), (7, lightcraft_engine::media::ONLINE_ONLY.into(), r.catalog_rev, cloud));
     r.failed.insert(Slot::ThumbQuick(broken), (8, "no quick preview".into(), r.catalog_rev, broken));
     assert_eq!(r.thumb_failure(cloud), Some(lightcraft_engine::media::ONLINE_ONLY));
-    assert_eq!(r.thumb_failure(broken), None);
+    assert_eq!(r.thumb_failure(broken), Some("no quick preview"));
 }
 
 /// A regular thumbnail error that arrives after the quick thumbnail's online-only answer is the newer one (the
@@ -3056,6 +3198,8 @@ fn a_profile_reimported_with_other_content_drops_its_photos_thumbnail_failures()
     r.remember_thumb(&ph, 256, 77, false, 10);
     r.note_thumb_failure(Slot::Thumb(PhotoId(1)), 77, "read error");
     r.failed.insert(Slot::Thumb(PhotoId(1)), (77, "read error".into(), r.catalog_rev, PhotoId(1)));
+    // (left by a stand-in whose failure the thumbnail's replaced)
+    r.quick_tried.insert(Slot::ThumbQuick(PhotoId(1)), 77);
     assert!(r.thumb_failed_as_is(&ph, 256));
     let mut again = profiles.clone();
     again.set("lut:thumb-failed", look(20.0));
@@ -3065,6 +3209,7 @@ fn a_profile_reimported_with_other_content_drops_its_photos_thumbnail_failures()
     r.follow_profiles(&again);
     assert!(!r.thumb_failed_as_is(&ph, 256), "the photo's profile changed: its thumbnail is asked for again");
     assert!(!r.failed.contains_key(&Slot::Thumb(PhotoId(1))));
+    assert!(!r.quick_asked(Slot::ThumbQuick(PhotoId(1))), "its stand-in can be asked for again");
 }
 
 /// A profile imported again with only its camera restriction changed renders otherwise for the photos it now fits or

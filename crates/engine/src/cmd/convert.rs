@@ -560,7 +560,10 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     let new: Vec<lightcraft_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lightcraft_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
-    Ok(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}))
+    Ok(stacked_result(
+        json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}),
+        copies.iter().all(|c| c["stacked"] == true),
+    ))
 }
 
 /// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
@@ -594,21 +597,24 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
         // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
         // restored a trashed copy by relinking it to this very file
-        let existing = r["restored"]
+        let found = r["restored"]
             .get(0)
             .and_then(Value::as_u64)
             .or_else(|| r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()))
             .and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))
             .filter(|p| !p.deleted)
             .and_then(|p| match &p.source {
-                // only a copy this command could have made (next to the original, named `<name>-Edit…`: same bytes
-                // alone don't make another photo this one's copy) and whose file is still there
-                Source::File { path } if is_edit_copy_name(&ph.file_name, &dir, path) && Path::new(path).is_file() => Some((p.id.0, path.clone())),
+                Source::File { path } if Path::new(path).is_file() => Some((p.id.0, path.clone())),
                 _ => None,
             });
-        if existing.as_ref().is_none_or(|(_, path)| *path != out) {
+        // that photo's file can be the render itself, whatever the spelling of its path (#6158): then it must stay
+        let is_render = found.as_ref().is_some_and(|(_, path)| *path == out || (crate::export::Disk::native().same_file)(path, &out));
+        if !is_render {
             let _ = std::fs::remove_file(&out);
         }
+        // else only a copy this command could have made (next to the original, named `<name>-Edit…`): same bytes alone
+        // don't make another photo this one's copy
+        let existing = found.filter(|(_, path)| is_render || is_edit_copy_name(&ph.file_name, &dir, path));
         return match existing {
             Some((copy, path)) => {
                 // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a restored
@@ -617,16 +623,14 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
                     .catalog
                     .stack_of(lightcraft_catalog::PhotoId(copy))
                     .is_some_and(|st| st.photos.contains(&id) && st.top().0 == copy && !st.collapsed);
-                if !shown {
-                    stack_on_top(s, copy, id.0);
-                }
-                Ok(json!({"path": path, "id": copy, "original": id.0}))
+                let stacked = shown || stack_on_top(s, copy, id.0);
+                Ok(stacked_result(json!({"path": path, "id": copy, "original": id.0}), stacked))
             }
             None => Err(bad(C, "the edit copy could not be added")),
         };
     };
-    stack_on_top(s, new, id.0);
-    Ok(json!({"path": out, "id": new, "original": id.0}))
+    let stacked = stack_on_top(s, new, id.0);
+    Ok(stacked_result(json!({"path": out, "id": new, "original": id.0}), stacked))
 }
 
 /// Whether `copy` is where and as `edit_copy` names the copy of the photo called `original_name` in `dir`: in `dir`, with a
@@ -639,11 +643,24 @@ fn is_edit_copy_name(original_name: &str, dir: &str, copy: &str) -> bool {
     !stem.is_empty() && copy.parent().is_some_and(|p| same(&p.to_string_lossy(), dir)) && copy_stem.starts_with(&format!("{stem}-Edit"))
 }
 
-/// Stack an edit copy on top of its original, expanded so both show.
-fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
-    if let Err(e) = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false})) {
-        log::warn!("the edit copy was added but not stacked with its original: {e}");
+/// Stack an edit copy on top of its original, expanded so both show. Whether it worked.
+fn stack_on_top(s: &mut Session, copy: u64, original: u64) -> bool {
+    match s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false})) {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("the edit copy was added but not stacked with its original: {e}");
+            false
+        }
     }
+}
+
+/// An edit copy's result, which says when the copy was added but not stacked with its original (#5982).
+fn stacked_result(mut result: Value, stacked: bool) -> Value {
+    result["stacked"] = json!(stacked);
+    if !stacked {
+        result["warning"] = json!("the edit copy was added but could not be stacked with its original");
+    }
+    result
 }
 
 /// The op that brings a photo up to date with what its file is now (`info`, a fresh probe), or
@@ -1028,7 +1045,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original}]} (the app then opens them in the external editor)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}]}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked) (the app then opens them in the external editor)",
             has_active,
             edit_external
         ),

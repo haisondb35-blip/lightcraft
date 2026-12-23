@@ -1156,6 +1156,71 @@ fn cached_renders_match_uncached() {
     }
 }
 
+/// Mask alphas kept on the device across a slider drag: a warm render equals a fresh one whatever
+/// the edit (one each mask reads, and ones none of them read), the CPU's result within the bounds,
+/// and the alphas count in the stages' device bytes.
+#[test]
+fn cached_renders_with_masks_match_uncached() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 900, 600);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(640, 640);
+    let comp = |shape: MaskShape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let mask = |id: u32, shape: MaskShape| Mask { id, components: vec![comp(shape)], ..Default::default() };
+    let mut s = DevelopSettings::default();
+    typical(&mut s);
+    let stroke = BrushStroke { points: (0..10).map(|k| Point::new(0.1 + 0.07 * k as f64, 0.6)).collect(), size: 0.04, ..Default::default() };
+    s.masks = vec![
+        mask(1, MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false }),
+        mask(2, MaskShape::Brush { strokes: vec![stroke] }),
+        mask(3, MaskShape::LuminanceRange { lo: 0.3, hi: 0.7, lo_feather: 0.1, hi_feather: 0.1 }),
+        // no kernel: evaluated on the CPU and uploaded
+        mask(4, MaskShape::Subject),
+    ];
+    for (i, m) in s.masks.iter_mut().enumerate() {
+        m.adjust.exposure = 0.3 * i as f64 - 0.4;
+        m.adjust.clarity = 20.0;
+    }
+    let steps: Vec<Box<dyn Fn(&mut DevelopSettings)>> = vec![
+        Box::new(|_| {}),
+        Box::new(|s| s.light.exposure = 0.8),
+        Box::new(|s| s.masks[0].adjust.exposure = 1.0),
+        Box::new(|s| s.masks[3].adjust.amount = 50.0),
+        Box::new(|s| {
+            s.masks[0].components[0].shape =
+                MaskShape::Radial { center: Point::new(0.6, 0.4), rx: 0.2, ry: 0.2, angle: 0.0, feather: 30.0, invert: false }
+        }),
+        Box::new(|s| s.masks.swap(1, 2)),
+        Box::new(|s| {
+            s.wb.mode = WbMode::Custom;
+            s.wb.temp = 4300.0;
+        }),
+        // a perspective warp, then an old mask (on the corrected frame) with the same coordinates
+        Box::new(|s| s.geometry.vertical = 25.0),
+        Box::new(|s| s.masks[0].on_photo = false),
+        Box::new(|s| s.geometry.vertical = 0.0),
+        Box::new(|s| s.masks[1].visible = false),
+    ];
+    for (i, step) in steps.iter().enumerate() {
+        step(&mut s);
+        let warm = lightcraft_gpu::render(&src, &info, &s, &req, Some(&cache)).expect("gpu");
+        let fresh = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("gpu");
+        assert_eq!(warm.image, fresh.image, "step {i}");
+    }
+    check("masks after a cached drag", &src, &info, &s, &req);
+    // three visible masks of 4 B/px held on the device besides the stages
+    let out = lightcraft_gpu::render(&src, &info, &s, &req, Some(&cache)).expect("gpu").image;
+    let n = out.width * out.height;
+    let with = lightcraft_gpu::stage_bytes(&cache);
+    s.masks.clear();
+    let fresh = StageCache::default();
+    lightcraft_gpu::render(&src, &info, &s, &req, Some(&fresh)).expect("gpu");
+    assert!(with >= lightcraft_gpu::stage_bytes(&fresh) + 3 * 4 * n, "{with}");
+}
+
 /// Process V22's Exposure on a display-referred source compresses towards white instead of clipping
 /// (`lightcraft_pipeline::finish::expose`): the GPU kernel follows the CPU.
 #[test]
@@ -2346,6 +2411,65 @@ fn spots_match() {
         typical(&mut s);
         s.spots = spots;
         check(&format!("spots ({process:?}): {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+    }
+}
+
+#[test]
+fn fill_spots_match() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::SpotMode;
+    use lightcraft_pipeline::PixelWindow;
+    let side = 256;
+    let norm = |x: f64| x / side as f64;
+    let point = |x, y| Point::new(norm(x), norm(y));
+    // Dark blemishes on a flat field, with a bright source outside the Fill box.
+    let src = Arc::new(Rgb32f::from_fn(side, side, |x, y| {
+        let v = if (x.abs_diff(128) <= 5 && y.abs_diff(128) <= 5) || (x <= 7 && y.abs_diff(64) <= 5) {
+            0.03125
+        } else if x.abs_diff(192) <= 12 && y.abs_diff(128) <= 12 {
+            0.75
+        } else {
+            0.25
+        };
+        [v; 3]
+    }));
+    let fill = |x, y| Spot { mode: SpotMode::Fill, points: vec![point(x, y)], size: norm(12.0), feather: 50.0, opacity: 60.0, ..Default::default() };
+    let clone = Spot {
+        mode: SpotMode::Clone,
+        points: vec![point(128.0, 128.0)],
+        size: norm(10.0),
+        source_offset: Some(point(64.5, 0.0)),
+        ..Default::default()
+    };
+    let heal = Spot {
+        mode: SpotMode::Heal,
+        points: vec![point(139.0, 128.0)],
+        size: norm(10.0),
+        source_offset: Some(point(-11.5, 0.0)),
+        ..Default::default()
+    };
+    // Fill blends over Clone. Heal overlaps Fill and reads the original blemish as its source.
+    let mixed = [clone, fill(128.0, 128.0), heal];
+    let edge = [fill(2.0, 64.0)];
+    let fit = RenderRequest::fit(side, side);
+    let zoom = RenderRequest { window: Some(PixelWindow { x: 124, y: 122, w: 22, h: 14 }), ..fit };
+    let info = SourceInfo::default();
+    for process in [Process::V13, Process::V14] {
+        for (name, spots, req) in [("overlap", mixed.as_slice(), fit), ("edge", edge.as_slice(), fit), ("zoom", mixed.as_slice(), zoom)] {
+            let mut s = DevelopSettings { process: process.version(), spots: spots.to_vec(), ..Default::default() };
+            let cpu = render(&src, &info, &s, &req).image;
+            let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None)
+                .unwrap_or_else(|e| panic!("{process:?} Fill {name} must render on the GPU: {e:?}"))
+                .image;
+            let (mean, max, _) = diff(&cpu, &gpu);
+            assert!(mean < MEAN_LSB && max <= MAX_LSB, "{process:?} Fill {name}: mean {mean:.4} LSB, max {max} LSB");
+
+            s.spots.retain(|s| s.mode != SpotMode::Fill);
+            let without_fill = render(&src, &info, &s, &req).image;
+            assert!(diff(&cpu, &without_fill).1 > MAX_LSB, "{process:?} Fill {name} should change the image");
+        }
     }
 }
 

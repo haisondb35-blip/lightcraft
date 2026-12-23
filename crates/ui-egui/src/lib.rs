@@ -113,8 +113,8 @@ pub use clock::{monotonic_ms, now_ms};
 #[cfg(target_os = "linux")]
 pub use services::OpenModelFolderFn;
 pub use services::{
-    CheckEditorFn, HostAction, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed, SaveFile,
-    ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
+    CheckEditorFn, HostAction, KeepAwakeFn, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed,
+    SaveFile, ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
 };
 use state::{GestureFrame, InjectedPress};
 
@@ -201,6 +201,8 @@ pub struct LightcraftApp {
     /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
     /// but must reach the widgets' memory (saving a text edit under way before a library closes).
     egui_ctx: Option<egui::Context>,
+    /// The panel a command revealed since the dock last drew ([`docking::show`] takes it); of several, the last one.
+    dock_revealed: Option<docking::Panel>,
     /// The saves the engine refused the last time the text edits under way were saved before
     /// leaving (close, Quit, another library): the same text offered again is given up.
     /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
@@ -501,6 +503,10 @@ pub struct LightcraftApp {
     /// and when it was last read (egui time, s).
     pub(crate) screen_profile: Option<Vec<u8>>,
     pub(crate) screen_profile_read: Option<f64>,
+    /// What the host last took as keeping the machine awake (`services.keep_awake`): the reason, or `None` for idle.
+    pub(crate) awake_told: Option<String>,
+    /// The reason the host could not take and when it was asked (app clock, s), until it takes one.
+    pub(crate) awake_failed: Option<(f64, String)>,
     /// The last answer of `services.system_reduce_motion` and when it was read.
     pub(crate) system_reduce_motion: Option<bool>,
     pub(crate) system_reduce_motion_read: Option<f64>,
