@@ -4277,6 +4277,10 @@ fn slider_values_can_be_typed() {
     let (undo0, rating0) = (h.app.session.undo.len(), rating(&h));
     assert_eq!(h.request("ui.clickWidget", json!({"id": "sliderValue:light.exposure"}), t)["ok"], true);
     h.request("ui.text", json!({"text": "1,5"}), t);
+    for key in ["right", "left"] {
+        h.request("ui.key", json!({"key": key}), t);
+        assert_eq!(h.app.session.active(), Some(active), "the numeric field owns {key}");
+    }
     h.request("ui.key", json!({"key": "Enter"}), t);
     assert!((exposure(&h) - 1.5).abs() < 1e-9, "{}", exposure(&h));
     assert_eq!(h.app.session.undo.len(), undo0 + 1, "one undo step");
@@ -4337,6 +4341,28 @@ fn arrow_keys_over_a_slider_value_separate_photo_navigation_and_edits() {
     h.step();
     assert_eq!(h.app.session.active(), Some(ids[0]));
     assert_eq!(contrast(&h), crate::widgets::nudged(contrast_spec, before, 1.0), "the vertical nudge still reaches the slider");
+}
+
+/// The mask panel uses its own slider rows. Switching photos must leave the local edit on the source.
+#[test]
+fn a_focused_mask_slider_allows_photo_navigation() {
+    let mut h = demo([1300.0, 1200.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "masking"}), t);
+    h.app.run("mask.add", json!({"kind": "linear"})).unwrap();
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:exposure"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let exposure = |h: &Headless| h.app.session.develop_of(ids[0]).unwrap().masks[0].adjust.exposure;
+    let before = exposure(&h);
+    h.request("ui.key", json!({"key": "up"}), t);
+    let adjusted = exposure(&h);
+    assert!(adjusted > before);
+    h.request("ui.key", json!({"key": "right"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(exposure(&h), adjusted);
 }
 
 /// Shift+Up over a value is five nudges and one undo step; the focused slider does not also move.
@@ -4438,9 +4464,9 @@ fn focused_slider_keys_follow_real_focus_instead_of_the_hovered_value() {
     focused(&h, "slider:light.contrast");
 }
 
-/// With no value hovered, a selected slider keeps Left/Right: it changes and the photo does not.
+/// A click leaves the track focused. Only vertical arrows should edit it, even away from the row.
 #[test]
-fn a_focused_slider_keeps_left_right_when_no_value_is_hovered() {
+fn a_focused_slider_keeps_up_down_and_leaves_left_right_to_the_photos() {
     let mut h = demo([1300.0, 900.0]);
     let t = Duration::from_secs(10);
     let ids = h.app.session.visible_cloned();
@@ -4448,11 +4474,79 @@ fn a_focused_slider_keeps_left_right_when_no_value_is_hovered() {
     h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
     h.settle(SETTLE);
     assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
     let exposure = |h: &Headless| h.app.session.develop_of(ids[0]).unwrap().light.exposure;
     let before = exposure(&h);
-    h.request("ui.key", json!({"key": "right"}), t);
+    h.request("ui.key", json!({"key": "up"}), t);
     assert_eq!(h.app.session.active(), Some(ids[0]));
     assert!(exposure(&h) > before);
+    h.request("ui.key", json!({"key": "down"}), t);
+    assert!((exposure(&h) - before).abs() < 1e-9);
+
+    h.request("ui.move", json!({"x": 500.0, "y": 400.0}), t);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let edits = h.app.session.undo.len();
+    h.request("ui.key", json!({"key": "right"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert!((exposure(&h) - before).abs() < 1e-9);
+    h.request("ui.key", json!({"key": "left"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[0]));
+    assert_eq!(h.app.session.undo.len(), edits, "navigation must not edit either photo");
+
+    // Quick successive presses can arrive together. The edit belongs to the photo still on screen.
+    h.settle(SETTLE);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let before = exposure(&h);
+    let next = h.app.session.develop_of(ids[1]).unwrap().light.exposure;
+    for key in [egui::Key::ArrowUp, egui::Key::ArrowRight] {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    }
+    h.step();
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert!(exposure(&h) > before);
+    assert_eq!(h.app.session.develop_of(ids[1]).unwrap().light.exposure, next);
+}
+
+/// Unbinding Previous Photo leaves Left to the track. A simultaneous Right must wait for that edit.
+#[test]
+fn an_unbound_slider_arrow_edits_the_source_before_the_bound_arrow_navigates() {
+    check_unbound_slider_arrow("edit", "light.exposure");
+}
+
+#[test]
+fn an_unbound_slider_arrow_does_not_change_the_next_photos_geometry() {
+    check_unbound_slider_arrow("crop", "geometry.vertical");
+}
+
+fn check_unbound_slider_arrow(panel: &str, control: &str) {
+    let mut h = demo([1300.0, 1200.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    let (source, next) = (ids[1], ids[2]);
+    h.app.run("library.select", json!({"ids": [source.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": panel}), t);
+    if panel == "crop" {
+        h.app.ui.crop_manual_open = true;
+    }
+    h.settle(SETTLE);
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "library.previous", None).unwrap();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": format!("slider:{control}")}), t)["ok"], true);
+    assert!(crate::widgets::slider_has_focus(&h.view.ctx));
+    let value = |h: &Headless, id| lightcraft_develop::controls::get(&h.app.session.develop_of(id).unwrap(), control).unwrap();
+    let initial = value(&h, source);
+    h.request("ui.key", json!({"key": "left"}), t);
+    assert_eq!(h.app.session.active(), Some(source));
+    assert!(value(&h, source) < initial, "unbound Left alone adjusts the slider");
+    let (before, untouched) = (value(&h, source), value(&h, next));
+    for key in [egui::Key::ArrowLeft, egui::Key::ArrowRight] {
+        h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    }
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(value(&h, next), untouched, "Left must not edit the destination");
+    assert_eq!(h.app.session.active(), Some(next), "Right must still navigate");
+    assert!(value(&h, source) < before, "Left must reach the focused slider");
 }
 
 /// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint
@@ -5996,7 +6090,7 @@ fn previews_follow_the_screen_profile_while_none_is_chosen() {
     let screen = Arc::new(Mutex::new(Some(write_named(NamedSpace::DisplayP3))));
     let mut h = demo([1000.0, 700.0]);
     let read = screen.clone();
-    h.app.services.screen_profile = Some(Box::new(move || read.lock().unwrap().clone()));
+    h.app.services.screen_profile = Some(crate::ScreenProfile::Poll(Box::new(move || read.lock().unwrap().clone().map(Arc::new))));
     let t = Duration::from_secs(10);
     h.step();
     assert_eq!(h.app.renderer.display_id(), Some(id(NamedSpace::DisplayP3)), "the screen's profile");
@@ -6026,6 +6120,64 @@ fn previews_follow_the_screen_profile_while_none_is_chosen() {
     *screen.lock().unwrap() = None;
     assert!(h.step_until(SETTLE, |h| h.app.renderer.display_id().is_none()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pushed_screen_profiles_follow_the_display_setting() {
+    use lightcraft_codecs::{NamedSpace, icc::write_named};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    let dir = std::env::temp_dir().join(format!("lightcraft-screen-profile-watch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let chosen = dir.join("prophoto.icc");
+    std::fs::write(&chosen, write_named(NamedSpace::ProPhoto)).unwrap();
+    let chosen = chosen.to_string_lossy().into_owned();
+    let profile: Rc<RefCell<Option<Arc<Vec<u8>>>>> = Rc::new(RefCell::new(None));
+    let modes: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let mut h = demo([1000.0, 700.0]);
+    h.app.ui.settings.display_profile = chosen.clone();
+    h.app.services.screen_profile = Some(crate::ScreenProfile::Watch(Box::new({
+        let (profile, modes) = (Rc::clone(&profile), Rc::clone(&modes));
+        move |automatic| {
+            let mut modes = modes.borrow_mut();
+            if modes.last() != Some(&automatic) {
+                modes.push(automatic);
+            }
+            if !automatic {
+                profile.borrow_mut().take();
+            }
+            RefCell::borrow(&profile).clone()
+        }
+    })));
+    h.step();
+    assert_eq!(*RefCell::borrow(&modes), [false], "an explicit profile from preferences never enables the watcher");
+    let explicit = h.app.renderer.display_id().unwrap();
+
+    h.app.ui.settings.display_profile.clear();
+    h.step();
+    assert_eq!(*RefCell::borrow(&modes), [false, true]);
+    assert!(h.app.renderer.display_id().is_none(), "sRGB while the watcher starts");
+    *profile.borrow_mut() = Some(Arc::new(write_named(NamedSpace::DisplayP3)));
+    h.step();
+    let automatic = h.app.renderer.display_id().unwrap();
+    assert_ne!(automatic, explicit);
+
+    let reply = h.app.run("app.displayProfile", json!({"path": null})).unwrap();
+    assert_eq!(reply["screen"], true, "choosing automatic again retains the live snapshot");
+    assert_eq!(h.app.renderer.display_id(), Some(automatic));
+    h.app.run("app.displayProfile", json!({"path": chosen})).unwrap();
+    assert_eq!(*RefCell::borrow(&modes), [false, true, false], "the command pauses the watcher immediately");
+    assert_eq!(h.app.renderer.display_id(), Some(explicit));
+    h.app.run("app.displayProfile", json!({"path": null})).unwrap();
+    assert_eq!(*RefCell::borrow(&modes), [false, true, false, true]);
+    assert!(h.app.renderer.display_id().is_none(), "re-enabling discards the earlier profile");
+    *profile.borrow_mut() = Some(Arc::new(write_named(NamedSpace::DisplayP3)));
+    h.step();
+    assert_eq!(h.app.renderer.display_id(), Some(automatic));
+    *profile.borrow_mut() = None;
+    h.step();
+    assert!(h.app.renderer.display_id().is_none(), "profile removal returns to sRGB");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Settings (⌘,): tabs switch, app settings change the UI state, library settings go through
