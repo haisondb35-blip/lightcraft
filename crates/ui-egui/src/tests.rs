@@ -1,5 +1,6 @@
 mod activity;
 mod aidefringe;
+mod album_dialog_library;
 mod album_picker;
 mod album_remove;
 mod alt_preview;
@@ -139,6 +140,7 @@ mod rules_editor;
 mod rules_reorder;
 mod sam_setup;
 mod scan_probes;
+mod scope_places;
 mod scope_space;
 mod scope_tabs;
 mod scroll;
