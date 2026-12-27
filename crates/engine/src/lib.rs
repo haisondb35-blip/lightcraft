@@ -23,6 +23,8 @@ pub mod aidefringe;
 pub mod apple_photos;
 pub mod availability;
 pub mod camera_detail;
+pub mod camera_import;
+pub mod camera_looks;
 pub(crate) mod camera_preview;
 pub mod camera_profiles;
 pub mod cloud_files;
@@ -550,6 +552,9 @@ pub struct Interaction {
     /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
     /// as they are, where an Auto request is worked out on the pixels.
     pub numbers_wb: bool,
+    /// When a preview last failed to read the photo for `requested_wb`: the pending Auto is tried again only after
+    /// [`presets::AUTO_WB_RETRY`], not on every step.
+    pub auto_failed_at: Option<web_time::Instant>,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -808,6 +813,9 @@ pub struct Session {
     pub library_folder: Option<String>,
     /// Copied metadata (`photo.copyMetadata`): photo.setMeta params.
     pub meta_clipboard: Option<Value>,
+    /// The copied Color Grading wheel (`grading.copyWheel`), apart from [`Session::clipboard`], so copying a wheel
+    /// doesn't replace copied develop settings.
+    grading_clipboard: Option<lightcraft_develop::Wheel>,
     /// The photo that was active before the current one (Paste Settings from Previous).
     pub previous_active: Option<PhotoId>,
     /// Groups last used for Copy (Lightroom remembers them).
@@ -955,6 +963,8 @@ pub struct Session {
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
     /// it runs ([`prep`]).
     pub prep: prep::PrepState,
@@ -1102,6 +1112,7 @@ impl Session {
             focus_scan: Default::default(),
             clipboard: None,
             meta_clipboard: None,
+            grading_clipboard: None,
             browse: None,
             library_folder: None,
             previous_active: None,
@@ -1164,6 +1175,8 @@ impl Session {
             detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            smart_whites: Default::default(),
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
@@ -1290,6 +1303,8 @@ impl Session {
         if self.depth > 0 || self.starting_waiting {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_smart_whites();
         self.starting_waiting = true;
         // (bounded: each turn takes one task out of a line that is at most this long)
         for _ in 0..activity::MAX_WAITING {
@@ -2599,7 +2614,7 @@ impl Session {
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
         let requested = settings;
-        let settings = Arc::new(self.fit_constrained_crop(id, requested.clone()));
+        let settings = self.fit_constrained_crop(id, requested.clone());
         let crop_edited = self.develop_of(id).is_some_and(|d| d.crop.geometry != requested.crop.geometry);
         if self.interaction.as_ref().is_some_and(|i| i.photo == id) {
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
@@ -2613,14 +2628,26 @@ impl Session {
                 i.requested_wb = requested.wb;
                 i.numbers_wb = numbers;
                 i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
+                i.auto_failed_at = None;
             }
-            let mut shown = (*settings).clone();
-            if auto_wb == AutoWb::Refresh {
+            let mut shown = settings;
+            if let Some(photo) = self.catalog.photo(id)
+                && presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut shown)
+            {
+                self.note_kept_own_profile(id);
+            }
+            // a photo that could not be read is read again only once the failure is old enough, not on every step: until
+            // then a step that brings no white balance keeps the shown one
+            let failed_at = self.interaction.as_ref().and_then(|i| i.auto_failed_at);
+            let waiting = !names_wb && requested.wb == shown_now.wb && failed_at.is_some_and(|at| at.elapsed() < presets::AUTO_WB_RETRY);
+            if auto_wb == AutoWb::Refresh && !waiting {
                 // an edit that carries the shown white balance (a Custom fallback after a failed Auto) leaves the
-                // pending Auto request standing: this preview tries it again, and keeps the shown one if it fails
+                // pending Auto request standing while it is unresolved: this preview tries it again, and keeps the shown
+                // one if it fails
                 let pending = self
                     .interaction
                     .as_ref()
+                    .filter(|i| i.auto_unresolved)
                     .map(|i| i.requested_wb)
                     .filter(|w| !names_wb && requested.wb == shown_now.wb && w.mode == lightcraft_develop::WbMode::Auto && *w != shown_now.wb);
                 let mut wanted = shown.clone();
@@ -2634,12 +2661,16 @@ impl Session {
                         shown = wanted;
                         if let Some(i) = &mut self.interaction {
                             i.auto_unresolved = false;
+                            i.auto_failed_at = None;
                         }
                     }
                     Ok(()) => {}
                     // without a pending request the white balance kept is the shown one, which `wanted` carries
                     Err(e) => {
                         log::warn!("Auto white balance on photo {}: {e}", id.0);
+                        if let Some(i) = &mut self.interaction {
+                            i.auto_failed_at = Some(web_time::Instant::now());
+                        }
                         if pending.is_none() {
                             shown = wanted;
                         }
@@ -2657,7 +2688,7 @@ impl Session {
         let own_auto = self.own_auto_wb(id, &requested, label);
         // settings that bring their own white balance are whole ones (a version restore, Copy Before to After)
         let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
-        let mut ops = vec![self.develop_op_supplied(id, (*settings).clone(), label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
+        let mut ops = vec![self.develop_op_supplied(id, settings, label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
@@ -2806,6 +2837,9 @@ impl Session {
         // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
         old_json["lens_blur"] = serde_json::json!(old.lens_blur);
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
+        // except a Circle bokeh, which stored JSON leaves out: going back to it is a change Auto Sync carries
+        old_json["lens_blur"]["bokeh"] = serde_json::json!(old.lens_blur.bokeh);
+        new_json["lens_blur"]["bokeh"] = serde_json::json!(new.lens_blur.bokeh);
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
             // A selection can mix converted and ordinary cameras, even of the same model.
@@ -2986,7 +3020,7 @@ impl Session {
     fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, supplied: Supplied) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
+        let fit_kept = presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut settings);
         if fit_kept {
             self.note_kept_own_profile(id);
         }
@@ -3139,6 +3173,7 @@ impl Session {
             requested_wb: original.wb,
             auto_unresolved: false,
             numbers_wb: false,
+            auto_failed_at: None,
             original,
             original_edited,
             deferred_sidecar: false,

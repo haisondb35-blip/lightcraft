@@ -20,6 +20,7 @@ pub mod agents;
 pub mod assistant;
 pub mod brush_live;
 pub mod bug_report;
+pub mod camera_import;
 pub mod canvas_keys;
 pub mod channel;
 mod command_error;
@@ -103,6 +104,7 @@ mod app;
 mod auto_settings;
 mod caches;
 mod clock;
+mod film_defects;
 mod negative_task;
 mod services;
 
@@ -323,6 +325,8 @@ pub struct LightcraftApp {
     /// The frame being laid out is the offscreen one of a headless screenshot: it has no pointer of
     /// its own, so it must not end a drag the window's pointer is still holding.
     drawing_offscreen: bool,
+    /// A command has run since the last UI pass replaced the views' demand for originals.
+    full_demand_stale: bool,
     /// The last headless capture had no pixels for a photo it drew from the GPU.
     shot_lacks_pixels: bool,
     /// Pointer inactivity state for auto-hiding the cursor in full-screen preview (#5532).
@@ -466,6 +470,8 @@ pub struct LightcraftApp {
     pub(crate) scans_stopping: import::StoppingScans,
     /// Files that waited for a library and wait for the running import or Synchronize Folder too.
     pub waiting_import: panels::library_problem::WaitingImport,
+    /// A camera being read for File → Import from Device (`camera_import`).
+    pub camera: Option<camera_import::CameraTask>,
     /// Native open requests still queued or being classified by the host.
     pub host_import: panels::notices::HostImport,
     /// The folders the scan of the review on screen listed, for the import that review starts (and no other).
