@@ -206,7 +206,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.layoutImageMatte", "Layout Image Matte", None, ""),
     ("view.navigator", "Navigator", None, "Window"),
     ("panel.edit", "Edit Panel", Some("E"), "Window"),
-    ("panel.profiles", "Profile Browser", None, "Window"),
+    ("panel.profiles", "Profile Browser", Some("Alt+Shift+P"), "Window"),
     // brian-local: Claude or ChatGPT on the open library and photo.
     ("panel.assistant", "AI Assistant", None, "Window"),
     ("panel.crop", "Crop & Geometry", Some("C"), "Window"),
