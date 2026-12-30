@@ -40,6 +40,8 @@ mod stored;
 pub mod tally;
 
 use std::collections::BTreeMap;
+#[cfg(not(test))]
+use std::collections::HashSet as DedupSet;
 use std::sync::Arc;
 
 pub use dates::{DateRun, GroupBy};
@@ -57,6 +59,8 @@ pub use query::{DateGroup, Filter, Person, RatingOp, Sort, SortKey, mix64};
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
 pub use store::{FsStore, MemStore, Store};
+#[cfg(test)]
+use tests::dedup::DedupSet;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CatalogError {
@@ -184,6 +188,11 @@ pub enum Op {
         id: PhotoId,
         #[serde(default)]
         cursor: Option<usize>,
+    },
+    /// Remember rendered looks exported successfully, independently of edit undo/redo.
+    SetHistoryExports {
+        id: PhotoId,
+        serials: Vec<u64>,
     },
     AddAlbum {
         album: Album,
@@ -1265,7 +1274,9 @@ impl Catalog {
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
-            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } | Op::SetHistoryExports { .. } => {
+                self.changes.now = Aspects::NONE
+            }
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1418,6 +1429,11 @@ impl Catalog {
             Op::SetHistoryCursor { id, cursor } => {
                 let p = self.photo_mut(id)?;
                 Op::SetHistoryCursor { id, cursor: std::mem::replace(&mut p.history_cursor, cursor) }
+            }
+            Op::SetHistoryExports { id, mut serials } => {
+                let p = self.photo_mut(id)?;
+                serials.drain(..serials.len().saturating_sub(HISTORY_LIMIT));
+                Op::SetHistoryExports { id, serials: std::mem::replace(&mut p.history_exports, serials) }
             }
             Op::AddAlbum { album } => {
                 self.plans = PlansMemo::default();
@@ -1995,6 +2011,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetHistory { .. }
         | Op::PushHistory { .. }
         | Op::SetHistoryCursor { .. }
+        | Op::SetHistoryExports { .. }
         | Op::RenameAlbum { .. }
         | Op::SetAlbumOrder { .. }
         | Op::SetAlbumPhotos { .. }
