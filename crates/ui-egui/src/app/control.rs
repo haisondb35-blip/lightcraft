@@ -39,6 +39,7 @@ impl LightcraftApp {
             // intermediate source so that it gets a fresh reveal visit.
             crate::panels::left::observe_browse(self, ctx);
         }
+        self.control_rx = rx;
     }
 
     /// The control requests waiting for the window, in order: the agent link's (Settings › AI
